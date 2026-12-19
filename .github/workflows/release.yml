@@ -16,7 +16,7 @@ on:
         type: boolean
         default: true
       overview_note:
-        description: 'Overview note'
+        description: 'Overview note (use \n for a line break or \n\n for a new paragraph)'
         required: false
         default: ''
 

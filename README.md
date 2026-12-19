@@ -6,7 +6,7 @@ A GitHub Action that automates semantic versioning for your repository by creati
 
 - Automatic semantic version tag creation (v1.2.3)
 - Optional parent version tag management (v1, v1.2)
-- GitHub release generation with automatic changelog
+- Automatic release notes grouped by commit type with a welcome for first-time contributors
 - Dry run mode for testing
 - Validation to prevent duplicate tags
 - Comprehensive outputs for downstream workflow steps
@@ -63,7 +63,24 @@ jobs:
     draft_release: true
 ```
 
+### Automatic Release Notes
+
+```yaml
+- uses: chase-roohms/tag-and-release@v1
+  with:
+    version_bump: minor
+    overview_note: 'Batch processing is here.\n\nSelect files across pages.\nCancel jobs together.'
+```
+
+The overview accepts actual newlines (including YAML block scalars) and literal `\n` in a single-line input. Use `\n\n` to separate paragraphs and `\\n` to display the characters `\n`. Other escape sequences are left alone.
+
+The action groups non-merge commits since the previous version, including direct pushes. For example, `feat(ui): add search` appears under **Features** and `fix: restore downloads` appears under **Bug Fixes**. Scopes, PR references and short commit hashes stay visible. A `!` or a `BREAKING CHANGE:` footer marks a breaking change. Custom types get their own headings. Untyped commits appear under **Other Changes**. Empty sections are omitted.
+
+**New Contributors** welcomes each first-time PR author identified by GitHub's [generated release notes](https://docs.github.com/en/rest/releases/releases#generate-release-notes-content-for-a-release) and links to their first PR. Bot accounts ending in `[bot]` are skipped. If GitHub cannot generate notes, the action logs a warning and keeps the grouped changes.
+
 ### Custom Release Notes
+
+An existing file replaces the overview, grouped changes and contributor welcome. The action still appends version and tag information. Supply either `release_notes_file` or `overview_note`.
 
 ```yaml
 - uses: chase-roohms/tag-and-release@v1
@@ -73,6 +90,8 @@ jobs:
 ```
 
 ### Dry Run Mode
+
+With `create_release: true` (the default), the workflow summary includes a preview of the release notes. A dry run creates no tags or releases.
 
 ```yaml
 - uses: chase-roohms/tag-and-release@v1
@@ -105,6 +124,7 @@ jobs:
 | `dry_run` | Calculate version but don't create tags | No | `false` |
 | `create_release` | Create a GitHub release in addition to tags | No | `true` |
 | `draft_release` | Create release as a draft instead of publishing immediately | No | `false` |
+| `overview_note` | Introduction for generated notes. Accepts literal `\n` and multiline text | No | `""` |
 | `release_notes_file` | Path to markdown file with custom release notes | No | `""` |
 | `update_parent_tags` | Update parent version tags | No | `false` |
 
@@ -154,6 +174,7 @@ jobs:
 
 ## Requirements
 
+- Bash, Git and the GitHub CLI. Automatic notes also use Python 3.7+ (standard library only).
 - The repository must be checked out with full git history (`fetch-depth: 0`)
 - Git tags must follow the semantic versioning format: `v*.*.*` (e.g., v1.0.0)
 - The GitHub token must have write access to repository contents
@@ -169,7 +190,7 @@ jobs:
 
 ## Initial Release
 
-If no semantic version tags exist in the repository, the action will create `v1.0.0` as the initial version regardless of the bump type specified.
+If no semantic version tags exist in the repository, the action will create `v0.0.1` as the initial version regardless of the bump type specified.
 
 ## Example Workflows
 

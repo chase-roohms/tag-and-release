@@ -15,7 +15,7 @@ inputs:
     description: "Version bump type: major, minor, or patch"
     required: true
   dry_run:
-    description: "Dry run mode - calculate version but don't create tags (true/false)"
+    description: "Preview the version and release notes without creating tags or releases (true/false)"
     required: false
     default: "false"
   create_release:
@@ -27,7 +27,7 @@ inputs:
     required: false
     default: "false"
   overview_note:
-    description: "Overview note to include in the release notes (optional, only included when auto generating notes)"
+    description: 'Optional introduction for generated notes. Use \n for line breaks or \n\n for paragraphs.'
     required: false
     default: ""
   release_notes_file:
@@ -80,6 +80,8 @@ runs:
     - name: Calculate new version
       id: version
       shell: bash
+      env:
+        INPUT_VERSION_BUMP: ${{ inputs.version_bump }}
       run: |
         # Get the latest tag
         LATEST_TAG=$(git tag --list 'v*.*.*' --sort=-v:refname | head -n1)
@@ -100,7 +102,7 @@ runs:
           IFS='.' read -r MAJOR MINOR PATCH <<< "$VERSION"
           
           # Increment version based on input
-          case "${{ inputs.version_bump }}" in
+          case "$INPUT_VERSION_BUMP" in
             major)
               MAJOR=$((MAJOR + 1))
               MINOR=0
@@ -124,7 +126,7 @@ runs:
         echo "new_version=$NEW_VERSION" >> $GITHUB_OUTPUT
         echo "minor_version=$MINOR_VERSION" >> $GITHUB_OUTPUT
         echo "major_version=$MAJOR_VERSION" >> $GITHUB_OUTPUT
-        echo "bump_type=${{ inputs.version_bump }}" >> $GITHUB_OUTPUT
+        echo "bump_type=$INPUT_VERSION_BUMP" >> $GITHUB_OUTPUT
         
         echo "::notice::New version will be: $NEW_VERSION"
         echo "::notice::Minor version tag: $MINOR_VERSION"
@@ -140,6 +142,64 @@ runs:
           exit 1
         else
           echo "exists=false" >> $GITHUB_OUTPUT
+        fi
+
+    - name: Prepare release notes
+      id: notes
+      if: ${{ inputs.create_release == 'true' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        INPUT_OVERVIEW_NOTE: ${{ inputs.overview_note }}
+        INPUT_RELEASE_NOTES_FILE: ${{ inputs.release_notes_file }}
+        INPUT_UPDATE_PARENT_TAGS: ${{ inputs.update_parent_tags }}
+        INPUT_VERSION_BUMP: ${{ inputs.version_bump }}
+        INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        NEW_VERSION: ${{ steps.version.outputs.new_version }}
+        MINOR_VERSION: ${{ steps.version.outputs.minor_version }}
+        MAJOR_VERSION: ${{ steps.version.outputs.major_version }}
+        PREVIOUS_VERSION: ${{ steps.version.outputs.previous_version }}
+      run: |
+        NOTES_FILE=$(mktemp "$RUNNER_TEMP/release-notes.XXXXXXXX")
+        echo "path=$NOTES_FILE" >> "$GITHUB_OUTPUT"
+
+        # Check if custom release notes file exists
+        if [ -n "$INPUT_RELEASE_NOTES_FILE" ] && [ -f "$INPUT_RELEASE_NOTES_FILE" ]; then
+          cat "$INPUT_RELEASE_NOTES_FILE" >> "$NOTES_FILE"
+          printf '\n\n---\n\n' >> "$NOTES_FILE"
+        else
+          python3 -I "$GITHUB_ACTION_PATH/release_notes.py" >> "$NOTES_FILE"
+        fi
+
+        # Append version information
+        cat >> "$NOTES_FILE" << EOF
+        ## Version Information
+        - Full version: \`${NEW_VERSION}\`
+        - Minor version tag: \`${MINOR_VERSION}\`
+        - Major version tag: \`${MAJOR_VERSION}\`
+
+        ## Updated Tags
+        EOF
+
+        if [ "$INPUT_UPDATE_PARENT_TAGS" == "true" ]; then
+          if [ "$INPUT_VERSION_BUMP" == "patch" ]; then
+            printf '%s\n' "- \`${MINOR_VERSION}\` → \`${NEW_VERSION}\` (updated)" >> "$NOTES_FILE"
+            printf '%s\n' "- \`${MAJOR_VERSION}\` → \`${NEW_VERSION}\` (updated)" >> "$NOTES_FILE"
+          elif [ "$INPUT_VERSION_BUMP" == "minor" ]; then
+            printf '%s\n' "- \`${MINOR_VERSION}\` → \`${NEW_VERSION}\` (created)" >> "$NOTES_FILE"
+            printf '%s\n' "- \`${MAJOR_VERSION}\` → \`${NEW_VERSION}\` (updated)" >> "$NOTES_FILE"
+          elif [ "$INPUT_VERSION_BUMP" == "major" ]; then
+            printf '%s\n' "- \`${MINOR_VERSION}\` → \`${NEW_VERSION}\` (created)" >> "$NOTES_FILE"
+            printf '%s\n' "- \`${MAJOR_VERSION}\` → \`${NEW_VERSION}\` (created)" >> "$NOTES_FILE"
+          fi
+        else
+          printf '%s\n' "Parent tags not updated (update_parent_tags=false)" >> "$NOTES_FILE"
+        fi
+
+        if [ "$INPUT_DRY_RUN" == "true" ]; then
+          echo "# Release notes preview" >> "$GITHUB_STEP_SUMMARY"
+          cat "$NOTES_FILE" >> "$GITHUB_STEP_SUMMARY"
+          rm -f "$NOTES_FILE"
         fi
 
     - name: Configure git
@@ -245,64 +305,11 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.token }}
-        INPUT_OVERVIEW_NOTE: ${{ inputs.overview_note }}
-        INPUT_RELEASE_NOTES_FILE: ${{ inputs.release_notes_file }}
-        INPUT_UPDATE_PARENT_TAGS: ${{ inputs.update_parent_tags }}
-        INPUT_VERSION_BUMP: ${{ inputs.version_bump }}
         INPUT_DRAFT_RELEASE: ${{ inputs.draft_release }}
         NEW_VERSION: ${{ steps.version.outputs.new_version }}
-        MINOR_VERSION: ${{ steps.version.outputs.minor_version }}
-        MAJOR_VERSION: ${{ steps.version.outputs.major_version }}
-        PREVIOUS_VERSION: ${{ steps.version.outputs.previous_version }}
+        NOTES_FILE: ${{ steps.notes.outputs.path }}
       run: |
-        NOTES_FILE=$(mktemp)
         trap 'rm -f "$NOTES_FILE"' EXIT
-
-        # Check if custom release notes file exists
-        if [ -n "$INPUT_RELEASE_NOTES_FILE" ] && [ -f "$INPUT_RELEASE_NOTES_FILE" ]; then
-          cat "$INPUT_RELEASE_NOTES_FILE" >> "$NOTES_FILE"
-          printf '\n\n---\n\n' >> "$NOTES_FILE"
-        else
-          # Generate auto release notes
-          if [ -n "$INPUT_OVERVIEW_NOTE" ]; then
-            printf '%s\n' "$INPUT_OVERVIEW_NOTE" >> "$NOTES_FILE"
-          fi
-
-          printf '\n## Changes\n\n' >> "$NOTES_FILE"
-
-          if [ "$PREVIOUS_VERSION" != "none" ]; then
-            git log "${PREVIOUS_VERSION}..${NEW_VERSION}" --pretty=format:"- %s (%h)" --no-merges >> "$NOTES_FILE"
-          else
-            printf 'Initial release\n' >> "$NOTES_FILE"
-          fi
-
-          printf '\n\n' >> "$NOTES_FILE"
-        fi
-
-        # Append version information
-        cat >> "$NOTES_FILE" << EOF
-        ## Version Information
-        - Full version: \`${NEW_VERSION}\`
-        - Minor version tag: \`${MINOR_VERSION}\`
-        - Major version tag: \`${MAJOR_VERSION}\`
-
-        ## Updated Tags
-        EOF
-
-        if [ "$INPUT_UPDATE_PARENT_TAGS" == "true" ]; then
-          if [ "$INPUT_VERSION_BUMP" == "patch" ]; then
-            printf '%s\n' "- \`${MINOR_VERSION}\` → \`${NEW_VERSION}\` (updated)" >> "$NOTES_FILE"
-            printf '%s\n' "- \`${MAJOR_VERSION}\` → \`${NEW_VERSION}\` (updated)" >> "$NOTES_FILE"
-          elif [ "$INPUT_VERSION_BUMP" == "minor" ]; then
-            printf '%s\n' "- \`${MINOR_VERSION}\` → \`${NEW_VERSION}\` (created)" >> "$NOTES_FILE"
-            printf '%s\n' "- \`${MAJOR_VERSION}\` → \`${NEW_VERSION}\` (updated)" >> "$NOTES_FILE"
-          elif [ "$INPUT_VERSION_BUMP" == "major" ]; then
-            printf '%s\n' "- \`${MINOR_VERSION}\` → \`${NEW_VERSION}\` (created)" >> "$NOTES_FILE"
-            printf '%s\n' "- \`${MAJOR_VERSION}\` → \`${NEW_VERSION}\` (created)" >> "$NOTES_FILE"
-          fi
-        else
-          printf '%s\n' "Parent tags not updated (update_parent_tags=false)" >> "$NOTES_FILE"
-        fi
 
         # Create the release (draft or published)
         DRAFT_FLAG=""
@@ -325,16 +332,20 @@ runs:
     - name: Generate summary output
       id: summary
       shell: bash
+      env:
+        INPUT_VERSION_BUMP: ${{ inputs.version_bump }}
+        INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        INPUT_UPDATE_PARENT_TAGS: ${{ inputs.update_parent_tags }}
       run: |
         # Create JSON array of updated tags
         TAGS_UPDATED='["${{ steps.version.outputs.new_version }}"'
         
-        if [ "${{ inputs.update_parent_tags }}" == "true" ]; then
-          if [ "${{ inputs.version_bump }}" == "patch" ]; then
+        if [ "$INPUT_UPDATE_PARENT_TAGS" == "true" ]; then
+          if [ "$INPUT_VERSION_BUMP" == "patch" ]; then
             TAGS_UPDATED="$TAGS_UPDATED, \"${{ steps.version.outputs.minor_version }}\", \"${{ steps.version.outputs.major_version }}\""
-          elif [ "${{ inputs.version_bump }}" == "minor" ]; then
+          elif [ "$INPUT_VERSION_BUMP" == "minor" ]; then
             TAGS_UPDATED="$TAGS_UPDATED, \"${{ steps.version.outputs.minor_version }}\", \"${{ steps.version.outputs.major_version }}\""
-          elif [ "${{ inputs.version_bump }}" == "major" ]; then
+          elif [ "$INPUT_VERSION_BUMP" == "major" ]; then
             TAGS_UPDATED="$TAGS_UPDATED, \"${{ steps.version.outputs.minor_version }}\", \"${{ steps.version.outputs.major_version }}\""
           fi
         fi
@@ -343,25 +354,25 @@ runs:
         echo "tags_updated=$TAGS_UPDATED" >> $GITHUB_OUTPUT
         
         # Generate summary
-        if [ "${{ inputs.dry_run }}" == "true" ]; then
+        if [ "$INPUT_DRY_RUN" == "true" ]; then
           echo "## 🧪 Dry Run - No Tags Created" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "### Version Information" >> $GITHUB_STEP_SUMMARY
           echo "- **New Version**: \`${{ steps.version.outputs.new_version }}\`" >> $GITHUB_STEP_SUMMARY
           echo "- **Previous Version**: \`${{ steps.version.outputs.previous_version }}\`" >> $GITHUB_STEP_SUMMARY
-          echo "- **Bump Type**: \`${{ inputs.version_bump }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **Bump Type**: \`$INPUT_VERSION_BUMP\`" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "### Tags That Would Be Created/Updated" >> $GITHUB_STEP_SUMMARY
           echo "- 🔍 \`${{ steps.version.outputs.new_version }}\` (would be created)" >> $GITHUB_STEP_SUMMARY
           
-          if [ "${{ inputs.update_parent_tags }}" == "true" ]; then
-            if [ "${{ inputs.version_bump }}" == "patch" ]; then
+          if [ "$INPUT_UPDATE_PARENT_TAGS" == "true" ]; then
+            if [ "$INPUT_VERSION_BUMP" == "patch" ]; then
               echo "- 🔍 \`${{ steps.version.outputs.minor_version }}\` (would be updated)" >> $GITHUB_STEP_SUMMARY
               echo "- 🔍 \`${{ steps.version.outputs.major_version }}\` (would be updated)" >> $GITHUB_STEP_SUMMARY
-            elif [ "${{ inputs.version_bump }}" == "minor" ]; then
+            elif [ "$INPUT_VERSION_BUMP" == "minor" ]; then
               echo "- 🔍 \`${{ steps.version.outputs.minor_version }}\` (would be created)" >> $GITHUB_STEP_SUMMARY
               echo "- 🔍 \`${{ steps.version.outputs.major_version }}\` (would be updated)" >> $GITHUB_STEP_SUMMARY
-            elif [ "${{ inputs.version_bump }}" == "major" ]; then
+            elif [ "$INPUT_VERSION_BUMP" == "major" ]; then
               echo "- 🔍 \`${{ steps.version.outputs.minor_version }}\` (would be created)" >> $GITHUB_STEP_SUMMARY
               echo "- 🔍 \`${{ steps.version.outputs.major_version }}\` (would be created)" >> $GITHUB_STEP_SUMMARY
             fi
@@ -372,19 +383,19 @@ runs:
           echo "### Version Information" >> $GITHUB_STEP_SUMMARY
           echo "- **New Version**: \`${{ steps.version.outputs.new_version }}\`" >> $GITHUB_STEP_SUMMARY
           echo "- **Previous Version**: \`${{ steps.version.outputs.previous_version }}\`" >> $GITHUB_STEP_SUMMARY
-          echo "- **Bump Type**: \`${{ inputs.version_bump }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **Bump Type**: \`$INPUT_VERSION_BUMP\`" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "### Tags Created/Updated" >> $GITHUB_STEP_SUMMARY
           echo "- ✅ \`${{ steps.version.outputs.new_version }}\` (new)" >> $GITHUB_STEP_SUMMARY
           
-          if [ "${{ inputs.update_parent_tags }}" == "true" ]; then
-            if [ "${{ inputs.version_bump }}" == "patch" ]; then
+          if [ "$INPUT_UPDATE_PARENT_TAGS" == "true" ]; then
+            if [ "$INPUT_VERSION_BUMP" == "patch" ]; then
               echo "- ✅ \`${{ steps.version.outputs.minor_version }}\` (updated)" >> $GITHUB_STEP_SUMMARY
               echo "- ✅ \`${{ steps.version.outputs.major_version }}\` (updated)" >> $GITHUB_STEP_SUMMARY
-            elif [ "${{ inputs.version_bump }}" == "minor" ]; then
+            elif [ "$INPUT_VERSION_BUMP" == "minor" ]; then
               echo "- ✅ \`${{ steps.version.outputs.minor_version }}\` (created)" >> $GITHUB_STEP_SUMMARY
               echo "- ✅ \`${{ steps.version.outputs.major_version }}\` (updated)" >> $GITHUB_STEP_SUMMARY
-            elif [ "${{ inputs.version_bump }}" == "major" ]; then
+            elif [ "$INPUT_VERSION_BUMP" == "major" ]; then
               echo "- ✅ \`${{ steps.version.outputs.minor_version }}\` (created)" >> $GITHUB_STEP_SUMMARY
               echo "- ✅ \`${{ steps.version.outputs.major_version }}\` (created)" >> $GITHUB_STEP_SUMMARY
             fi
